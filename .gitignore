@@ -1,0 +1,10 @@
+build/
+build_cmake/
+.build/
+third_party/
+benchmarks/data/
+tests/float_adversarial_vectors.h
+*.o
+*.a
+*.dylib
+.DS_Store

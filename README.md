@@ -1,0 +1,213 @@
+# kaonjson
+
+**Ultra-fast, strict RFC 8259 JSON serialization and deserialization engineered for Apple Silicon (MacBooks & iPhones), with portable C11 core and native Swift bindings.**
+
+---
+
+## What is this?
+
+`kaonjson` is a high-throughput JSON parser and serializer written in C11 with ARM64 NEON/PMULL intrinsics and thin Swift bindings. It is built from first principles to push JSON **reading, writing, and streaming** **2x–11x faster** than state-of-the-art C/C++ libraries (`yyjson` and `simdjson`) across all Apple Silicon hardware — without relaxing correctness:
+
+- **Synchronous Read & Write**: Parses JSON into a compact, 8-byte pre-order flat tape DOM and serializes back to minified or pretty JSON at up to **19.9 GB/s read** and **36.3 GB/s write** on an M1 Pro.
+- **Streaming Read & Write**: Incremental chunked pull parser (resilient down to 1-byte chunk splits), parallel NDJSON stream parser (**14.9 GB/s**), and a buffered / zero-copy parallel sink writer (**up to 54 GB/s**).
+- **Zero-compromise Compliance**: Passes 100% of `JSONTestSuite` (sync and 3-byte chunked streaming), full RFC 3629 UTF-8 validation, and **1.28M+** independent-oracle IEEE-754 shortest round-trip float proofs.
+- **Portable Roadmap**: Tuned for all Apple Silicon chips (A-series iPhones through M-series Macs via runtime `hw.perflevel0.physicalcpu` scaling — never hardcoded to a single chip), with a clean architecture ready for x86 AVX2/AVX-512 backends next.
+
+---
+
+## Who is this for?
+
+- **macOS & iOS engineers** bottlenecked by `JSONSerialization` / `Codable` (or even `yyjson` / `simdjson`) on large API payloads, GeoJSON/map tiles, ML embeddings, telemetry logs, or local caches.
+- **C/C++ and systems developers** building high-throughput data pipelines, proxies, log/NDJSON processors, or LLM/agent streaming services on Apple Silicon servers or developer workstations.
+- **Anyone who needs fast JSON *writing* as well as *reading*** — most SIMD libraries only accelerate parsing, while `kaonjson` applies SIMD, stateless pre-order tapes, and 1-multiply Schubfach formatting to serialization and streaming output too.
+
+---
+
+## How to use it
+
+### Option 1: Swift Package Manager (macOS & iOS)
+
+Add `kaonjson` to your `Package.swift`:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/davedx/kaonjson.git", branch: "main")
+]
+```
+
+Then import `KaonJSON` in Swift:
+
+```swift
+import Foundation
+import KaonJSON
+
+// 1. Synchronous Read & Write
+let raw = #"{"city":"Montréal","coords":[-73.5673,45.5017],"count":42}"#
+let doc = try KJDocument(string: raw)
+
+let city   = doc.root["city"]?.stringValue       // "Montréal"
+let count  = doc.root["count"]?.int64Value       // 42
+let coords = doc.root["coords"]?.arrayElements() // [-73.5673, 45.5017]
+
+let compactData = try doc.serialize()            // Minified JSON Data
+let prettyData  = try doc.serialize(pretty: true)
+
+// 2. Streaming Write (buffered 64 KB SIMD sink)
+var output = Data()
+let writer = KJStreamWriter { chunk in
+    output.append(contentsOf: chunk)
+    return true
+}
+try writer.beginObject()
+try writer.key("embedding")
+try writer.writeDoubleArray([0.125, -0.5, 0.875])
+try writer.endObject()
+try writer.flush()
+```
+
+### Option 2: C / C++ via CMake
+
+```cmake
+add_subdirectory(kaonjson)
+target_link_libraries(my_app PRIVATE kaonjson)
+```
+
+#### Synchronous Read & Write (C11)
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "kaonjson/kj.h"
+
+int main(void) {
+    const char* json = "{\"user\":\"ada\",\"scores\":[99.5,100.0]}";
+
+    // Parse (reusable kj_parser_t avoids allocations across repeated calls)
+    kj_parser_t* parser = kj_parser_create();
+    kj_result_t res;
+    kj_doc_t* doc = kj_parse(parser, json, strlen(json), NULL, &res);
+    if (!doc) {
+        fprintf(stderr, "Parse error %d at byte %zu: %s\n", res.err, res.pos, res.msg);
+        kj_parser_destroy(parser);
+        return 1;
+    }
+
+    // Read DOM values in O(1)
+    kj_val_t root = kj_doc_root(doc);
+    kj_val_t user;
+    if (kj_obj_get(root, "user", 4, &user)) {
+        kj_str_t s = kj_val_get_str(user);
+        printf("user = %.*s\n", (int)s.len, s.ptr);
+    }
+
+    // Serialize back to JSON (or kj_write_to_buf for zero-allocation output)
+    size_t out_len = 0;
+    char* out = kj_write(doc, NULL, &out_len, NULL);
+    printf("serialized = %s\n", out);
+
+    free(out);
+    kj_parser_destroy(parser);
+    return 0;
+}
+```
+
+#### Streaming Read (Chunked Pull & NDJSON)
+
+```c
+#include "kaonjson/kj.h"
+
+// Incremental chunked pull (feed arbitrary 1B .. multi-MB chunks from a socket or file)
+kj_stream_reader_t* sr = kj_sr_create(KJ_READ_DEFAULT);
+kj_token_t batch[256];
+size_t count = 0;
+
+kj_sr_feed(sr, chunk_ptr, chunk_len, is_eof);
+while (kj_sr_next_batch(sr, batch, 256, &count) == KJ_OK) {
+    for (size_t i = 0; i < count; i++) {
+        // Handle batch[i].kind (KJ_TOK_KEY, KJ_TOK_STRING, KJ_TOK_DOUBLE, ...)
+    }
+}
+kj_sr_destroy(sr);
+```
+
+For NDJSON streams, call `kj_parse_ndjson(data, len, opts, callback, ctx)` — automatically parallelized across Apple Silicon P-cores for large streams.
+
+---
+
+## Performance Benchmarks (Apple M1 Pro, `-O3 -flto=thin -arch arm64`)
+
+Measured against state-of-the-art C/C++ baselines (`yyjson` insitu / pre-allocated pool and `simdjson` DOM / `parse_many`):
+
+### 1. Synchronous Read (GB/s)
+| Dataset | Size | `yyjson` (insitu) | `simdjson` (DOM) | `kaonjson` | Speedup vs Fastest Baseline |
+|---|---:|---:|---:|---:|---:|
+| `twitter.json` | 617 KB | 3.56 | 3.36 | **8.98** | **2.52x** |
+| `citm_catalog.json` | 1.69 MB | 3.67 | 3.94 | **14.79** | **3.75x** |
+| `canada.json` | 2.20 MB | 1.51 | 1.19 | **5.76** | **3.82x** (`4.84x` vs `simdjson`) |
+| `gsoc-2018.json` | 3.25 MB | 3.48 | 4.24 | **19.93** | **4.71x** |
+| `mesh.json` | 707 KB | 1.29 | 1.20 | **4.30** | **3.33x** |
+| `apache_builds.json` | 124 KB | 2.38 | 3.74 | **6.47** | **1.73x** (`2.72x` vs `yyjson`) |
+
+### 2. Synchronous Write (GB/s)
+| Dataset | Output | `yyjson` (pool) | `kaonjson` | `kaonjson` (full re-escape check) | Speedup vs `yyjson` |
+|---|---:|---:|---:|---:|---:|
+| `twitter.json` | 456 KB | 4.51 | **16.29** | **15.18** | **3.61x** |
+| `citm_catalog.json` | 489 KB | 2.98 | **11.27** | **11.45** | **3.84x** |
+| `canada.json` | 2.04 MB | 1.19 | **6.03** | **5.99** | **5.06x** |
+| `gsoc-2018.json` | 3.00 MB | 4.61 | **36.28** | **30.30** | **7.88x** |
+| `apache_builds.json` | 92 KB | 4.79 | **11.77** | **9.59** | **2.46x** |
+| `mesh.json` | 635 KB | 1.39 | **3.82** | **3.79** | **2.74x** |
+
+### 3. Streaming Write — Zero-Copy Parallel Sink (GB/s)
+| Dataset | `yyjson` | `kaonjson` Stream Write | Speedup |
+|---|---:|---:|---:|
+| `twitter.json` | 4.51 | **26.94** | **5.97x** |
+| `citm_catalog.json` | 2.98 | **15.24** | **5.11x** |
+| `canada.json` | 1.19 | **6.39** | **5.36x** |
+| `gsoc-2018.json` | 4.61 | **42.81 – 54.06** | **9.29x – 11.74x** |
+| `apache_builds.json` | 4.79 | **15.14** | **3.16x** |
+| `mesh.json` | 1.39 | **3.96** | **2.85x** |
+
+### 4. Streaming Read — 16 MB NDJSON Stream (47,580 documents)
+| Engine | Throughput | Speedup |
+|---|---:|---:|
+| `simdjson::parse_many` | 2.73 GB/s | 1.00x |
+| **`kaonjson` (`kj_parse_ndjson`)** | **14.87 GB/s** | **5.44x** |
+
+---
+
+## Verification & Conformance
+
+- **Strict RFC 8259 + UTF-8**: `JSONTestSuite` **95/95 `y_`**, **188/188 `n_`**, **35 `i_`** (zero crashes) in both synchronous mode and adversarial 3-byte chunked streaming mode (`tests/test_conformance.cpp`).
+- **Independent-Oracle IEEE-754 Float Proof** (`tests/test_floats.cpp` + `tests/gen_float_adversarial.py`):
+  - **1,288,463 doubles** verified against `strtod` (bit-exact round-trip), mathematical shortest-length proof (neither 1-digit-shorter neighbor round-trips), and exact `(significand, exp10)` tie-breaking parity with `yyjson` (Dragonbox/Schubfach) — covering all 2,046 powers of 2 ±3 ULPs, 60,000 subnormals, all 633 powers of 10 ±3 ULPs, 50,028 continued-fraction worst-case doubles, all floats in `canada.json` & `mesh.json`, and 1,000,000 random bit patterns (**0 errors**).
+  - **502,645 decimal strings** verified bit-exact against `strtod` — including 58,172 continued-fraction worst-case 16–19 digit decimals (hitting 1,838 Eisel-Lemire ambiguity fallbacks and 8,324 128-bit `p5_lo` carry propagations) and 954 exact & ±1-at-digit-780 perturbed halfway midpoints up to 768+ digits (**0 errors**).
+
+---
+
+## Key Architectural Innovations
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design blueprint:
+
+1. **Stateless 64-Bit Pre-Order Flat Tape**: Compact 8-byte words (60-bit inline integers, zero-copy strings with pre-verified cleanliness bit, O(1) subtree skip offsets). Comma/colon placement depends solely on `(prev_tag, curr_tag)` — requiring zero stack, zero recursion, and enabling embarrassingly parallel serialization and zero-copy streaming sinks.
+2. **Algebraic Parallel Monoid Single-Document Parser**: 2-phase ARM64 NEON + `vmull_p64` (PMULL) quote-parity prefix-XOR + Dyck-monoid cross-chunk bracket/grammar stitching over Apple Silicon's shared L2 cache with 128-byte cache-line-isolated reusable worker arenas (zero per-call `malloc`/`mmap`).
+3. **Pure-GPR 8-Byte SWAR + 64-Byte NEON Hybrid Kernels**: Avoids Apple Silicon's 7–10 cycle NEON↔GPR domain-crossing stall on short keys/strings and 1–19 digit floats, while engaging 4-wide NEON + `vqtbl1q` + `vmull_p64` on 64-byte blocks and long strings.
+4. **1-Multiply Schubfach Double Formatter**: Derives interval bounds `vbl`/`vbr` via 128-bit bit-shift + add/sub from a single `UMULH` product, eliminating 66% of 128-bit multiplications while guaranteeing shortest bit-exact IEEE-754 round-trips.
+
+---
+
+## Building & Running Tests
+
+### CMake (C/C++ Library & Full Test Suite)
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+### Swift Package (macOS & iOS)
+```bash
+swift build -c release
+swift run -c release KaonJSONSmoke
+```
