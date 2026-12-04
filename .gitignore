@@ -15,4 +15,10 @@ bindings/node/dist/
 bindings/node/node_modules/
 bindings/node/*.tgz
 bindings/node/npm/*/*.tgz
+bindings/python/native/
+bindings/python/build/
+bindings/python/dist/
+bindings/python/*.egg-info/
+bindings/python/**/__pycache__/
+*.so
 .DS_Store

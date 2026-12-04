@@ -1,6 +1,6 @@
 # kaonjson
 
-**Ultra-fast, strict RFC 8259 JSON serialization and deserialization engineered for Apple Silicon (MacBooks & iPhones), with portable C11 core, native Swift bindings, and a Node-API 10 addon for Node.js.**
+**Ultra-fast, strict RFC 8259 JSON serialization and deserialization engineered for Apple Silicon (MacBooks & iPhones), with portable C11 core, native Swift bindings, a Node-API 10 npm package, and a CPython C-API pip package.**
 
 ---
 
@@ -167,6 +167,28 @@ doc.free();
 const jsonBuf = kaon.stringifyTyped(new Float64Array([1.25, -0.5, 3.5]));
 ```
 
+### Option 4: Python (Standalone pip / wheel Package, CPython C-API)
+
+`bindings/python/` packages `kaonjson` as a standalone C11/NEON CPython extension (`pyproject.toml` + `setup.py`, PEP 561 typed, GIL-released parallel parsing & serialization):
+
+```bash
+pip install ./bindings/python   # or python3 -m build inside bindings/python/
+```
+
+```python
+import kaonjson
+
+raw = b'{"user":{"name":"ada"},"scores":[99.5,100.0]}'
+
+obj  = kaonjson.loads(raw)                      # 1.9x–5.8x faster than stdlib json.loads (releases GIL)
+utf8 = kaonjson.dumps_bytes(obj)                # 3.2x–14.3x faster than stdlib json.dumps
+name = kaonjson.query(raw, "user", "name")      # 22x faster on-demand extraction
+flat = kaonjson.flatten_float64(raw, "scores")  # 24x faster packed float64 bytes (zero-copy NumPy)
+
+with kaonjson.parse_lazy(raw) as doc:
+    out = doc.to_bytes()                        # up to 105x faster parallel tape re-serialization
+```
+
 ---
 
 ## Performance Benchmarks (Apple M1 Pro, `-O3 -flto=thin -arch arm64`)
@@ -275,4 +297,13 @@ npm run build         # stages native C11 sources & compiles prebuilds/<triple>/
 npm test              # unit tests, edge cases, & full corpus deepStrictEqual vs V8
 npm run bench         # head-to-head benchmark suite vs V8 native JSON
 npm run pack:release  # creates standalone dist/kaonjson-*.tgz & dist/kaonjson-darwin-arm64-*.tgz
+```
+
+### Python Package (Build Wheel/sdist, Test, & Benchmark)
+```bash
+cd bindings/python
+python3 -m build                      # produces standalone dist/kaonjson-0.1.0.tar.gz & .whl
+pip install dist/kaonjson-*.whl
+python3 tests/test_kaonjson.py        # unit tests, NumPy, GIL-release, 6 corpora & JSONTestSuite
+python3 benchmarks/bench_python.py    # head-to-head benchmark suite vs stdlib json
 ```
