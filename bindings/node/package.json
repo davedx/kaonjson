@@ -1,6 +1,6 @@
 {
   "name": "kaonjson",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Ultra-fast strict RFC 8259 JSON engine for Node.js (ARM64 NEON/PMULL + Node-API 10)",
   "main": "./index.js",
   "module": "./index.mjs",
@@ -36,7 +36,7 @@
     "node": ">=20.19.0"
   },
   "optionalDependencies": {
-    "kaonjson-darwin-arm64": "0.1.0"
+    "kaonjson-darwin-arm64": "0.1.1"
   },
   "repository": {
     "type": "git",
