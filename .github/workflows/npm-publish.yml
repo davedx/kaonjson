@@ -1,0 +1,50 @@
+name: Publish npm Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-darwin-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Build and test Node-API addon
+        working-directory: bindings/node
+        run: |
+          npm run build
+          npm test
+      - name: Pack platform binary
+        working-directory: bindings/node
+        run: |
+          cp prebuilds/darwin-arm64/kaonjson.node npm/darwin-arm64/kaonjson.node
+      - name: Publish @kaonjson/darwin-arm64
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: bindings/node/npm/darwin-arm64
+        run: npm publish --access public --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  publish-main:
+    needs: [build-darwin-arm64]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Stage standalone C11 sources and publish kaonjson
+        working-directory: bindings/node
+        run: |
+          node scripts/stage-native.mjs
+          npm publish --access public --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

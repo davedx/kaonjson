@@ -16,18 +16,36 @@
     "index.js",
     "index.mjs",
     "index.d.ts",
-    "prebuilds/"
+    "install.mjs",
+    "build.mjs",
+    "binding.gyp",
+    "src/",
+    "native/",
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
-    "build": "node build.mjs",
+    "install": "node install.mjs",
+    "prepack": "node scripts/stage-native.mjs",
+    "build": "node scripts/stage-native.mjs && node build.mjs",
+    "pack:release": "node scripts/pack-release.mjs",
     "test": "node test.mjs",
     "bench": "node bench_v8.mjs"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.19.0"
   },
   "optionalDependencies": {
     "@kaonjson/darwin-arm64": "0.1.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/davedx/kaonjson.git",
+    "directory": "bindings/node"
+  },
+  "homepage": "https://github.com/davedx/kaonjson#readme",
+  "bugs": {
+    "url": "https://github.com/davedx/kaonjson/issues"
   },
   "keywords": [
     "json",
@@ -38,7 +56,8 @@
     "ndjson",
     "serializer",
     "parser",
-    "napi"
+    "napi",
+    "performance"
   ],
   "license": "MIT"
 }

@@ -1,0 +1,26 @@
+{
+  "name": "@kaonjson/darwin-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt Apple Silicon (darwin-arm64) native Node-API binary for kaonjson",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "./kaonjson.node",
+  "files": [
+    "kaonjson.node",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/davedx/kaonjson.git",
+    "directory": "bindings/node/npm/darwin-arm64"
+  },
+  "license": "MIT"
+}

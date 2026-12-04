@@ -1,4 +1,6 @@
+#ifndef NAPI_VERSION
 #define NAPI_VERSION 10
+#endif
 #include <node_api.h>
 
 #include <stdio.h>

@@ -10,5 +10,9 @@ tests/float_adversarial_vectors.h
 *.node
 bindings/node/prebuilds/
 bindings/node/build/
+bindings/node/native/
+bindings/node/dist/
 bindings/node/node_modules/
+bindings/node/*.tgz
+bindings/node/npm/*/*.tgz
 .DS_Store

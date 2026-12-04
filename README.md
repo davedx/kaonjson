@@ -133,12 +133,16 @@ kj_sr_destroy(sr);
 
 For NDJSON streams, call `kj_parse_ndjson(data, len, opts, callback, ctx)` — automatically parallelized across Apple Silicon P-cores for large streams.
 
-### Option 3: Node.js (Node-API 10 Native Addon)
+### Option 3: Node.js (Standalone npm Package, Node-API 10)
 
-`bindings/node/` packages `kaonjson` as an ABI-stable **Node-API 10** addon (`optionalDependencies` platform-package layout, CJS + ESM + TypeScript declarations):
+`bindings/node/` is packaged as a standalone npm library (`kaonjson` + `@kaonjson/darwin-arm64` via `optionalDependencies`, with automatic bundled-C11 source-compile fallback on other platforms, CJS + ESM + TypeScript declarations):
+
+```bash
+npm install kaonjson
+```
 
 ```js
-import kaon from './bindings/node/index.mjs';
+import kaon from "kaonjson";
 
 const buf = Buffer.from('{"user":{"name":"ada"},"scores":[99.5,100.0]}');
 
@@ -264,10 +268,11 @@ swift build -c release
 swift run -c release KaonJSONSmoke
 ```
 
-### Node.js Addon (Node-API 10)
+### Node.js Package (Build, Test, & Pack Standalone Tarballs)
 ```bash
 cd bindings/node
-node build.mjs      # builds prebuilds/darwin-arm64/kaonjson.node (-O3 -flto=thin)
-node test.mjs       # unit tests + full corpus deepStrictEqual vs V8 JSON.parse
-node bench_v8.mjs   # head-to-head benchmark suite vs V8 native JSON
+npm run build         # stages native C11 sources & compiles prebuilds/<triple>/kaonjson.node
+npm test              # unit tests, edge cases, & full corpus deepStrictEqual vs V8
+npm run bench         # head-to-head benchmark suite vs V8 native JSON
+npm run pack:release  # creates standalone dist/kaonjson-*.tgz & dist/kaonjson-darwin-arm64-*.tgz
 ```

@@ -4,6 +4,10 @@ const path = require("node:path");
 const fs = require("node:fs");
 
 function loadNative() {
+  if (process.env.KAONJSON_BINARY_PATH) {
+    return require(process.env.KAONJSON_BINARY_PATH);
+  }
+
   const triple = `${process.platform}-${process.arch}`;
   const pkgName = `@kaonjson/${triple}`;
 
@@ -12,7 +16,7 @@ function loadNative() {
     return require(pkgName);
   } catch {}
 
-  // 2. Try bundled local prebuild
+  // 2. Try bundled / locally built prebuild
   const localPrebuild = path.join(__dirname, "prebuilds", triple, "kaonjson.node");
   if (fs.existsSync(localPrebuild)) {
     return require(localPrebuild);
@@ -25,7 +29,8 @@ function loadNative() {
   }
 
   throw new Error(
-    `kaonjson native binary not found for ${triple}. Run "npm run build" in bindings/node or install ${pkgName}.`
+    `kaonjson native binary not found for ${triple}. ` +
+    `Ensure ${pkgName} is installed or run "npm run build" inside the kaonjson package.`
   );
 }
 
