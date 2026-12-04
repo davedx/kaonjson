@@ -1,12 +1,20 @@
 # kaonjson
 
-**Ultra-fast, strict RFC 8259 JSON serialization and deserialization engineered for Apple Silicon (MacBooks & iPhones), with portable C11 core, native Swift bindings, a Node-API 10 npm package, and a CPython C-API pip package.**
+[![npm](https://img.shields.io/npm/v/kaonjson?label=npm&color=cb3837)](https://www.npmjs.com/package/kaonjson)
+[![PyPI](https://img.shields.io/pypi/v/kaonjson?label=PyPI&color=3775a9)](https://pypi.org/project/kaonjson/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+
+**Ultra-fast, strict RFC 8259 JSON serialization and deserialization engineered for Apple Silicon (MacBooks & iPhones), with portable C11 core, native Swift bindings, a [Node.js npm package](https://www.npmjs.com/package/kaonjson), and a [Python PyPI package](https://pypi.org/project/kaonjson/).**
+
+- **Node.js (npm)**: [`kaonjson`](https://www.npmjs.com/package/kaonjson) (`npm install kaonjson`)
+- **Python (PyPI)**: [`kaonjson`](https://pypi.org/project/kaonjson/) (`pip install kaonjson`)
+- **Swift (SPM)** & **C/C++ (CMake)**: directly from this repository
 
 ---
 
 ## What is this?
 
-`kaonjson` is a high-throughput JSON parser and serializer written in C11 with ARM64 NEON/PMULL intrinsics, thin Swift bindings, and a zero-dependency Node-API 10 addon. It is built from first principles to push JSON **reading, writing, and streaming** **2x–11x faster** than state-of-the-art C/C++ libraries (`yyjson` and `simdjson`) and up to **41x faster than V8's native `JSON`** in Node.js — without relaxing correctness:
+`kaonjson` is a high-throughput JSON parser and serializer written in C11 with ARM64 NEON/PMULL intrinsics, thin Swift bindings, a zero-dependency Node-API 10 addon, and a GIL-released CPython C-API extension. It is built from first principles to push JSON **reading, writing, and streaming** **2x–11x faster** than state-of-the-art C/C++ libraries (`yyjson` and `simdjson`), up to **53x faster than V8's native `JSON`** in Node.js, and up to **110x faster than stdlib `json`** in Python — without relaxing correctness:
 
 - **Synchronous Read & Write**: Parses JSON into a compact, 8-byte pre-order flat tape DOM and serializes back to minified or pretty JSON at up to **19.9 GB/s read** and **36.3 GB/s write** on an M1 Pro.
 - **Streaming Read & Write**: Incremental chunked pull parser (resilient down to 1-byte chunk splits), parallel NDJSON stream parser (**14.9 GB/s**), and a buffered / zero-copy parallel sink writer (**up to 54 GB/s**).
@@ -133,9 +141,9 @@ kj_sr_destroy(sr);
 
 For NDJSON streams, call `kj_parse_ndjson(data, len, opts, callback, ctx)` — automatically parallelized across Apple Silicon P-cores for large streams.
 
-### Option 3: Node.js (Standalone npm Package, Node-API 10)
+### Option 3: Node.js ([npm: `kaonjson`](https://www.npmjs.com/package/kaonjson), Node-API 10)
 
-`bindings/node/` is packaged as a standalone npm library (`kaonjson` + `kaonjson-darwin-arm64` via `optionalDependencies`, with automatic bundled-C11 source-compile fallback on other platforms, CJS + ESM + TypeScript declarations):
+Published on npm as [`kaonjson`](https://www.npmjs.com/package/kaonjson) (with prebuilt Apple Silicon binary [`kaonjson-darwin-arm64`](https://www.npmjs.com/package/kaonjson-darwin-arm64) via `optionalDependencies`, automatic bundled-C11 source-compile fallback on other platforms, CJS + ESM + TypeScript declarations):
 
 ```bash
 npm install kaonjson
@@ -167,12 +175,12 @@ doc.free();
 const jsonBuf = kaon.stringifyTyped(new Float64Array([1.25, -0.5, 3.5]));
 ```
 
-### Option 4: Python (Standalone pip / wheel Package, CPython C-API)
+### Option 4: Python ([PyPI: `kaonjson`](https://pypi.org/project/kaonjson/), CPython C-API)
 
-`bindings/python/` packages `kaonjson` as a standalone C11/NEON CPython extension (`pyproject.toml` + `setup.py`, PEP 561 typed, GIL-released parallel parsing & serialization):
+Published on PyPI as [`kaonjson`](https://pypi.org/project/kaonjson/) (`bindings/python/`, PEP 561 typed, GIL-released parallel parsing & serialization, parallel NumPy/buffer serialization):
 
 ```bash
-pip install ./bindings/python   # or python3 -m build inside bindings/python/
+pip install kaonjson
 ```
 
 ```python
@@ -252,6 +260,21 @@ Run `node bindings/node/bench_v8.mjs` to reproduce:
 | **Eager `parse(buf)` — `twitter.json`** | 0.36 GB/s | **0.48 GB/s** | **1.35x** |
 
 > **How eager `parse(buf)` beats V8 `JSON.parse` on ALL 6 of 6 corpora:** `kaonjson` uses a **Hybrid Shared-Tape TurboFan Materializer**: C11/NEON/PMULL parses & validates JSON at 5–20 GB/s into reusable shared `Int32Array` + `Float64Array` + single-call Latin-1/UTF-8 string slabs with super-instructions for homogeneous numeric arrays, 2D coordinate pairs, and repeated-shape object arrays — letting V8 TurboFan allocate `PACKED_DOUBLE_ELEMENTS` arrays and in-object HiddenClass literals directly in NewSpace with zero per-node N-API crossings (automatically falling back to direct single-copy 64-batched C materialization for multi-MB prose-string documents like `gsoc-2018.json`, and gracefully respecting `--disallow-code-generation-from-strings`).
+
+### 6. Python (CPython C-API) vs Stdlib `json` (Python 3.15.2, Apple M1 Pro)
+
+Run `python3 bindings/python/benchmarks/bench_python.py` to reproduce:
+
+| Workload | stdlib `json` | `kaonjson` (PyPI) | Speedup |
+|---|---:|---:|---:|
+| **Eager `loads(bytes)`** (6 corpora) | 0.08 – 0.52 GB/s | **0.49 – 1.57 GB/s** | **1.86x – 5.77x** |
+| **Eager `dumps_bytes(obj)`** (6 corpora) | 0.05 – 0.47 GB/s | **0.57 – 1.79 GB/s** | **3.18x – 14.30x** |
+| **Validation** (`validate`, 6 corpora) | 0.08 – 0.52 GB/s | **3.01 – 17.04 GB/s** | **18.9x – 68.0x** |
+| **Minification** (`minify`, 6 corpora) | 0.03 – 0.24 GB/s | **1.50 – 7.80 GB/s** | **18.6x – 85.4x** |
+| **Tape Re-Serialization** (`doc.to_bytes`, 6 corpora) | 0.05 – 0.46 GB/s | **2.19 – 13.95 GB/s** | **18.4x – 105.1x** |
+| **On-Demand Query** (`twitter.json`) | 0.22 GB/s | **4.93 GB/s** | **22.3x** |
+| **Numeric Flatten** (`canada.json` 111K floats) | 0.08 GB/s | **1.79 GB/s** | **23.8x** |
+| **100K NumPy `float64` -> JSON bytes** | 0.05 GB/s | **5.82 GB/s** | **110.3x** |
 
 ---
 
