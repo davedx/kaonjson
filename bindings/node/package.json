@@ -1,0 +1,44 @@
+{
+  "name": "kaonjson",
+  "version": "0.1.0",
+  "description": "Ultra-fast strict RFC 8259 JSON engine for Node.js (ARM64 NEON/PMULL + Node-API 10)",
+  "main": "./index.js",
+  "module": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.mjs",
+    "index.d.ts",
+    "prebuilds/"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node test.mjs",
+    "bench": "node bench_v8.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "optionalDependencies": {
+    "@kaonjson/darwin-arm64": "0.1.0"
+  },
+  "keywords": [
+    "json",
+    "simd",
+    "neon",
+    "apple-silicon",
+    "arm64",
+    "ndjson",
+    "serializer",
+    "parser",
+    "napi"
+  ],
+  "license": "MIT"
+}

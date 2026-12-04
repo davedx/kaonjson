@@ -1,12 +1,12 @@
 # kaonjson
 
-**Ultra-fast, strict RFC 8259 JSON serialization and deserialization engineered for Apple Silicon (MacBooks & iPhones), with portable C11 core and native Swift bindings.**
+**Ultra-fast, strict RFC 8259 JSON serialization and deserialization engineered for Apple Silicon (MacBooks & iPhones), with portable C11 core, native Swift bindings, and a Node-API 10 addon for Node.js.**
 
 ---
 
 ## What is this?
 
-`kaonjson` is a high-throughput JSON parser and serializer written in C11 with ARM64 NEON/PMULL intrinsics and thin Swift bindings. It is built from first principles to push JSON **reading, writing, and streaming** **2x–11x faster** than state-of-the-art C/C++ libraries (`yyjson` and `simdjson`) across all Apple Silicon hardware — without relaxing correctness:
+`kaonjson` is a high-throughput JSON parser and serializer written in C11 with ARM64 NEON/PMULL intrinsics, thin Swift bindings, and a zero-dependency Node-API 10 addon. It is built from first principles to push JSON **reading, writing, and streaming** **2x–11x faster** than state-of-the-art C/C++ libraries (`yyjson` and `simdjson`) and up to **41x faster than V8's native `JSON`** in Node.js — without relaxing correctness:
 
 - **Synchronous Read & Write**: Parses JSON into a compact, 8-byte pre-order flat tape DOM and serializes back to minified or pretty JSON at up to **19.9 GB/s read** and **36.3 GB/s write** on an M1 Pro.
 - **Streaming Read & Write**: Incremental chunked pull parser (resilient down to 1-byte chunk splits), parallel NDJSON stream parser (**14.9 GB/s**), and a buffered / zero-copy parallel sink writer (**up to 54 GB/s**).
@@ -133,6 +133,36 @@ kj_sr_destroy(sr);
 
 For NDJSON streams, call `kj_parse_ndjson(data, len, opts, callback, ctx)` — automatically parallelized across Apple Silicon P-cores for large streams.
 
+### Option 3: Node.js (Node-API 10 Native Addon)
+
+`bindings/node/` packages `kaonjson` as an ABI-stable **Node-API 10** addon (`optionalDependencies` platform-package layout, CJS + ESM + TypeScript declarations):
+
+```js
+import kaon from './bindings/node/index.mjs';
+
+const buf = Buffer.from('{"user":{"name":"ada"},"scores":[99.5,100.0]}');
+
+// 1. Eager parse (beats V8 JSON.parse(buf.toString()) on 4/6 standard corpora)
+const obj = kaon.parse(buf);
+const withTyped = kaon.parse(buf, { typedArrays: true }); // numeric arrays -> Float64Array
+
+// 2. Zero-V8-heap validation, minification, & NDJSON streaming (6x–23x faster than V8)
+kaon.validate(buf);        // true
+kaon.minify(buf);          // Buffer
+kaon.validateNDJSON(ndBuf); // parallel P-core NDJSON validation
+
+// 3. On-demand queries & native tape document (10x–41x faster than V8)
+const name = kaon.query(buf, 'user', 'name');       // "ada" (zero full-tree allocation)
+const flat = kaon.flattenFloat64(buf, 'scores');    // Float64Array [99.5, 100]
+
+const doc = kaon.parseLazy(buf);                    // stays on native flat tape
+const out = doc.toBuffer();                         // parallel tape -> Buffer
+doc.free();
+
+// 4. Parallel TypedArray -> JSON Buffer (up to 30x faster than V8 JSON.stringify)
+const jsonBuf = kaon.stringifyTyped(new Float64Array([1.25, -0.5, 3.5]));
+```
+
 ---
 
 ## Performance Benchmarks (Apple M1 Pro, `-O3 -flto=thin -arch arm64`)
@@ -175,6 +205,27 @@ Measured against state-of-the-art C/C++ baselines (`yyjson` insitu / pre-allocat
 | `simdjson::parse_many` | 2.73 GB/s | 1.00x |
 | **`kaonjson` (`kj_parse_ndjson`)** | **14.87 GB/s** | **5.44x** |
 
+### 5. Node.js (Node-API 10) vs V8 Native `JSON` (Node v24.13.0, Apple M1 Pro)
+
+Run `node bindings/node/bench_v8.mjs` to reproduce:
+
+| Category / Workload | V8 Native `JSON` | `kaonjson` (Node-API 10) | Speedup |
+|---|---:|---:|---:|
+| **Validation** (`validate(buf)` across 6 corpora) | 0.35 – 0.84 GB/s | **4.29 – 17.74 GB/s** | **9.0x – 21.0x** |
+| **Minification** (`minify(buf)` across 6 corpora) | 0.13 – 0.33 GB/s | **0.98 – 4.98 GB/s** | **6.6x – 20.7x** |
+| **On-Demand Query** (`twitter`, `citm`, `gsoc`) | 0.34 – 0.89 GB/s | **5.14 – 8.41 GB/s** | **9.5x – 16.9x** |
+| **Numeric Flatten** (`canada.json` 111K coords -> `Float64Array`) | 0.33 GB/s | **1.81 GB/s** | **5.46x** |
+| **Re-Serialization** (`doc.toBuffer()` across 6 corpora) | 0.17 – 0.50 GB/s | **1.98 – 12.33 GB/s** | **7.2x – 41.2x** |
+| **TypedArray Serialization** (`100K Float64Array -> Buffer`) | 0.19 GB/s | **5.68 GB/s** | **30.7x** |
+| **16 MB NDJSON Validation** (47,580 lines) | 0.32 GB/s | **7.46 GB/s** | **23.0x** |
+| **Eager Full JS Object (`parse(buf)`) — `gsoc-2018.json`** | 0.84 GB/s *(0.97 Str)* | **1.23 – 1.29 GB/s** | **1.46x – 1.54x** |
+| **Eager Full JS Object (`parse(buf)`) — `mesh.json` (`typedArrays`)** | 0.49 GB/s *(0.53 Str)* | **0.63 – 0.72 GB/s** | **1.29x – 1.40x** |
+| **Eager Full JS Object (`parse(buf)`) — `citm_catalog.json`** | 0.48 GB/s | **0.56 – 0.59 GB/s** | **1.18x – 1.25x** |
+| **Eager Full JS Object (`parse(buf)`) — `twitter.json`** | 0.37 GB/s | **0.40 GB/s** | **1.09x** |
+| *Eager Full JS Object — `apache_builds.json` / `canada.json`* | *0.66 / 0.39 GB/s* | *0.44 / 0.18 GB/s* | *0.67x / 0.47x* |
+
+> **Why eager `parse(buf)` beats V8 on 4 of 6 corpora — and where V8 still wins:** `kaonjson` uses reusable generation-stamped L1 key interning (`node_api_create_property_key_latin1`), 64-batched `napi_define_properties`, small-int caching, and parallel native parsing to overcome N-API call overhead on large/string-heavy/numeric-array documents (`gsoc-2018`, `mesh`, `citm_catalog`, `twitter`). On `canada.json` (56,045 tiny 2-element `[lon, lat]` arrays), per-element V8 heap allocation still favors V8's internal parser — use `kaon.flattenFloat64` (**5.46x faster**) or `kaon.parseLazy` for GeoJSON/coordinate workloads.
+
 ---
 
 ## Verification & Conformance
@@ -210,4 +261,12 @@ ctest --test-dir build --output-on-failure
 ```bash
 swift build -c release
 swift run -c release KaonJSONSmoke
+```
+
+### Node.js Addon (Node-API 10)
+```bash
+cd bindings/node
+node build.mjs      # builds prebuilds/darwin-arm64/kaonjson.node (-O3 -flto=thin)
+node test.mjs       # unit tests + full corpus deepStrictEqual vs V8 JSON.parse
+node bench_v8.mjs   # head-to-head benchmark suite vs V8 native JSON
 ```
