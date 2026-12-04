@@ -91,7 +91,46 @@ console.log("kaonjson Node addon info:", kaon.info());
   assert.strictEqual(min.toString(), '{"async":true,"n":123}');
 }
 
-// 7. Full corpus deepStrictEqual against V8 JSON.parse (if benchmark data exists)
+// 7. Edge cases: __proto__ safety, duplicate keys, astral UTF-8/emoji, -0, large int64, homo arrays
+{
+  // __proto__ must be an own data property (never mutate Object.prototype) across all object paths
+  const protoCases = [
+    '{"__proto__":"polluted","a":"1"}',
+    '{"a":"1","b":"2","c":"3","d":"4","e":"5","f":"6","g":"7","h":"8","__proto__":"9"}',
+    JSON.stringify(Array.from({ length: 24 }, (_, i) => ({ a: String(i), b: "x" }))).replace(/"b"/g, '"__proto__"'),
+  ];
+  for (const s of protoCases) {
+    const got = kaon.parse(Buffer.from(s));
+    const ref = JSON.parse(s);
+    const target = Array.isArray(got) ? got[0] : got;
+    assert.strictEqual(Object.getPrototypeOf(target), Object.prototype);
+    assert.strictEqual(Object.getOwnPropertyDescriptor(target, "__proto__")?.enumerable, true);
+    assert.deepStrictEqual(got, ref);
+  }
+
+  // Duplicate keys (including inside homogeneous object arrays >= 16)
+  const dupRows = "[" + Array.from({ length: 20 }, (_, i) => `{"a":"${i}","a":"final${i}"}`).join(",") + "]";
+  assert.deepStrictEqual(kaon.parse(Buffer.from(dupRows)), JSON.parse(dupRows));
+
+  // Astral UTF-8 / emoji / surrogate pairs / escaped unicode / empty strings mixed with ASCII
+  const unicodePayload = JSON.stringify({
+    emoji: "🚀🔥👨‍👩‍👧‍👦",
+    arabic: "مرحبا بالعالم",
+    cjk: "日本語テスト",
+    empty: "",
+    mixed: ["a", "🚀", "", "é", "𝄞", "ascii", "𐐷𐐷"],
+    pairs: [[-0.0, 1.5], [9007199254740991, -9007199254740991]],
+  });
+  const uGot = kaon.parse(Buffer.from(unicodePayload));
+  const uRef = JSON.parse(unicodePayload);
+  assert.deepStrictEqual(uGot, uRef);
+  assert.ok(Object.is(kaon.parse(Buffer.from("-0")), -0));
+  assert.ok(Object.is(kaon.parse(Buffer.from("[-0, 1.5, 2.5]"))[0], -0));
+  assert.ok(Object.is(kaon.parse(Buffer.from("[[-0, 1.5], [2.5, -0]]"))[0][0], -0));
+  assert.ok(Object.is(kaon.parse(Buffer.from("[[-0, 1.5], [2.5, -0]]"))[1][1], -0));
+}
+
+// 8. Full corpus deepStrictEqual against V8 JSON.parse (if benchmark data exists)
 for (const fn of ["twitter.json", "citm_catalog.json", "canada.json", "gsoc-2018.json", "apache_builds.json", "mesh.json"]) {
   const full = path.join(dataDir, fn);
   if (!fs.existsSync(full)) continue;
@@ -102,4 +141,4 @@ for (const fn of ["twitter.json", "citm_catalog.json", "canada.json", "gsoc-2018
   assert.strictEqual(kaon.validate(buf), true);
 }
 
-console.log("ALL NODE-API TESTS PASSED (including full corpus deepStrictEqual vs V8 JSON.parse)!");
+console.log("ALL NODE-API TESTS PASSED (including edge cases & full corpus deepStrictEqual vs V8 JSON.parse)!");

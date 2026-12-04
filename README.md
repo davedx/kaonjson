@@ -142,7 +142,7 @@ import kaon from './bindings/node/index.mjs';
 
 const buf = Buffer.from('{"user":{"name":"ada"},"scores":[99.5,100.0]}');
 
-// 1. Eager parse (beats V8 JSON.parse(buf.toString()) on 4/6 standard corpora)
+// 1. Eager parse (beats V8 JSON.parse(buf.toString()) on ALL 6/6 standard corpora — up to 8.1x!)
 const obj = kaon.parse(buf);
 const withTyped = kaon.parse(buf, { typedArrays: true }); // numeric arrays -> Float64Array
 
@@ -211,20 +211,21 @@ Run `node bindings/node/bench_v8.mjs` to reproduce:
 
 | Category / Workload | V8 Native `JSON` | `kaonjson` (Node-API 10) | Speedup |
 |---|---:|---:|---:|
-| **Validation** (`validate(buf)` across 6 corpora) | 0.35 – 0.84 GB/s | **4.29 – 17.74 GB/s** | **9.0x – 21.0x** |
-| **Minification** (`minify(buf)` across 6 corpora) | 0.13 – 0.33 GB/s | **0.98 – 4.98 GB/s** | **6.6x – 20.7x** |
-| **On-Demand Query** (`twitter`, `citm`, `gsoc`) | 0.34 – 0.89 GB/s | **5.14 – 8.41 GB/s** | **9.5x – 16.9x** |
-| **Numeric Flatten** (`canada.json` 111K coords -> `Float64Array`) | 0.33 GB/s | **1.81 GB/s** | **5.46x** |
-| **Re-Serialization** (`doc.toBuffer()` across 6 corpora) | 0.17 – 0.50 GB/s | **1.98 – 12.33 GB/s** | **7.2x – 41.2x** |
-| **TypedArray Serialization** (`100K Float64Array -> Buffer`) | 0.19 GB/s | **5.68 GB/s** | **30.7x** |
-| **16 MB NDJSON Validation** (47,580 lines) | 0.32 GB/s | **7.46 GB/s** | **23.0x** |
-| **Eager Full JS Object (`parse(buf)`) — `gsoc-2018.json`** | 0.84 GB/s *(0.97 Str)* | **1.23 – 1.29 GB/s** | **1.46x – 1.54x** |
-| **Eager Full JS Object (`parse(buf)`) — `mesh.json` (`typedArrays`)** | 0.49 GB/s *(0.53 Str)* | **0.63 – 0.72 GB/s** | **1.29x – 1.40x** |
-| **Eager Full JS Object (`parse(buf)`) — `citm_catalog.json`** | 0.48 GB/s | **0.56 – 0.59 GB/s** | **1.18x – 1.25x** |
-| **Eager Full JS Object (`parse(buf)`) — `twitter.json`** | 0.37 GB/s | **0.40 GB/s** | **1.09x** |
-| *Eager Full JS Object — `apache_builds.json` / `canada.json`* | *0.66 / 0.39 GB/s* | *0.44 / 0.18 GB/s* | *0.67x / 0.47x* |
+| **Validation** (`validate(buf)` across 6 corpora) | 0.36 – 0.89 GB/s | **4.29 – 18.87 GB/s** | **8.3x – 33.6x** |
+| **Minification** (`minify(buf)` across 6 corpora) | 0.13 – 0.35 GB/s | **1.52 – 8.66 GB/s** | **9.5x – 31.1x** |
+| **On-Demand Query** (`twitter`, `citm`, `gsoc`) | 0.36 – 0.85 GB/s | **12.01 – 18.95 GB/s** | **22.3x – 33.8x** |
+| **Numeric Flatten** (`canada.json` 111K coords -> `Float64Array`) | 0.33 GB/s | **1.79 GB/s** | **5.43x** |
+| **Re-Serialization** (`doc.toBuffer()` across 6 corpora) | 0.17 – 0.51 GB/s | **2.25 – 13.95 GB/s** | **10.7x – 45.2x** |
+| **TypedArray Serialization** (`100K Float64Array -> Buffer`) | 0.19 GB/s | **6.58 GB/s** | **35.1x** |
+| **16 MB NDJSON Validation** (47,580 lines) | 0.34 GB/s | **13.24 – 16.79 GB/s** | **39.5x – 53.4x** |
+| **Eager `parse(buf)` — `canada.json`** | 0.39 GB/s *(0.44 Str)* | **3.20 GB/s** | **8.18x** *(7.3x vs Str)* |
+| **Eager `parse(buf)` — `mesh.json`** | 0.50 GB/s *(0.56 Str)* | **1.83 GB/s** *(2.26 Typed)* | **3.66x – 4.50x** *(4.0x vs Str)* |
+| **Eager `parse(buf)` — `apache_builds.json`** | 0.70 GB/s *(0.73 Str)* | **1.62 – 1.98 GB/s** | **2.31x – 2.85x** *(2.7x vs Str)* |
+| **Eager `parse(buf)` — `gsoc-2018.json`** | 0.91 GB/s *(1.01 Str)* | **1.37 – 1.40 GB/s** | **1.51x – 1.54x** *(1.39x vs Str)* |
+| **Eager `parse(buf)` — `citm_catalog.json`** | 0.49 GB/s | **0.66 GB/s** | **1.36x** |
+| **Eager `parse(buf)` — `twitter.json`** | 0.36 GB/s | **0.48 GB/s** | **1.35x** |
 
-> **Why eager `parse(buf)` beats V8 on 4 of 6 corpora — and where V8 still wins:** `kaonjson` uses reusable generation-stamped L1 key interning (`node_api_create_property_key_latin1`), 64-batched `napi_define_properties`, small-int caching, and parallel native parsing to overcome N-API call overhead on large/string-heavy/numeric-array documents (`gsoc-2018`, `mesh`, `citm_catalog`, `twitter`). On `canada.json` (56,045 tiny 2-element `[lon, lat]` arrays), per-element V8 heap allocation still favors V8's internal parser — use `kaon.flattenFloat64` (**5.46x faster**) or `kaon.parseLazy` for GeoJSON/coordinate workloads.
+> **How eager `parse(buf)` beats V8 `JSON.parse` on ALL 6 of 6 corpora:** `kaonjson` uses a **Hybrid Shared-Tape TurboFan Materializer**: C11/NEON/PMULL parses & validates JSON at 5–20 GB/s into reusable shared `Int32Array` + `Float64Array` + single-call Latin-1/UTF-8 string slabs with super-instructions for homogeneous numeric arrays, 2D coordinate pairs, and repeated-shape object arrays — letting V8 TurboFan allocate `PACKED_DOUBLE_ELEMENTS` arrays and in-object HiddenClass literals directly in NewSpace with zero per-node N-API crossings (automatically falling back to direct single-copy 64-batched C materialization for multi-MB prose-string documents like `gsoc-2018.json`, and gracefully respecting `--disallow-code-generation-from-strings`).
 
 ---
 

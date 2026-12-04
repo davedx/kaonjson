@@ -136,13 +136,38 @@ typedef struct kj_mat_ctx {
     kj_key_slot_t    key_cache[KJ_KEY_CACHE_SIZE];
 } kj_mat_ctx_t;
 
+#define KJ_KEY_ID_TBL_SIZE 4096u
+#define KJ_KEY_ID_TBL_MASK (KJ_KEY_ID_TBL_SIZE - 1u)
+
+typedef struct kj_str_ref {
+    const char* ptr;
+    uint32_t    len;
+    uint8_t     is_ascii;
+} kj_str_ref_t;
+
+typedef struct kj_key_id_slot {
+    uint32_t    gen;
+    uint32_t    key_id;
+    uint64_t    hash;
+    const char* ptr;
+    uint32_t    len;
+} kj_key_id_slot_t;
+
 typedef struct kj_addon_state {
-    kj_parser_t*  parser;
-    kj_mat_ctx_t* mat_ctx; /* Reusable materialization cache: ZERO calloc/memset per parse! */
-    char*         write_buf; /* Reusable L2-warm output buffer for kj_write_to_buf */
-    size_t        write_cap;
-    napi_ref      doc_ctor_ref;
-    napi_ref      sw_ctor_ref;
+    kj_parser_t*      parser;
+    kj_mat_ctx_t*     mat_ctx;    /* Reusable materialization cache: ZERO calloc/memset per parse! */
+    char*             write_buf;  /* Reusable L2-warm output buffer for kj_write_to_buf */
+    size_t            write_cap;
+    char*             str_slab;   /* Reusable ASCII string slab for shared-tape TurboFan materializer */
+    size_t            str_slab_cap;
+    char*             u8_slab;    /* Reusable UTF-8 string slab (single N-API call for all non-ASCII!) */
+    size_t            u8_slab_cap;
+    kj_str_ref_t*     pack_keys;
+    uint32_t          pack_keys_cap;
+    kj_key_id_slot_t* key_id_tbl; /* 4096-slot generation-stamped key->id dedup table */
+    uint32_t          key_id_gen;
+    napi_ref          doc_ctor_ref;
+    napi_ref          sw_ctor_ref;
 } kj_addon_state_t;
 
 static void kj_addon_cleanup(void* arg) {
@@ -151,6 +176,10 @@ static void kj_addon_cleanup(void* arg) {
     if (st->parser) kj_parser_destroy(st->parser);
     free(st->mat_ctx);
     free(st->write_buf);
+    free(st->str_slab);
+    free(st->u8_slab);
+    free(st->pack_keys);
+    free(st->key_id_tbl);
     free(st);
 }
 
@@ -564,6 +593,821 @@ static napi_value napi_kj_parse(napi_env env, napi_callback_info info) {
     napi_value out = kj_materialize_doc_from(env, st->mat_ctx, doc, 0, typed_arrays, min_typed_len);
     if (owned) free((void*)raw);
     return out;
+}
+
+/* ============================================================================
+ * 1b. Shared-Tape TurboFan Materializer (_parseToTape)
+ *     Parses JSON in C11/NEON/PMULL, packs flat pre-order bytecode + f64 + ASCII
+ *     string slab + deduplicated property keys in ONE pure-C pass with ZERO
+ *     per-node N-API boundary crossings!
+ * ============================================================================ */
+
+enum {
+    KJ_OP_NULL             = 0,
+    KJ_OP_TRUE             = 1,
+    KJ_OP_FALSE            = 2,
+    KJ_OP_INT32            = 3,
+    KJ_OP_DOUBLE           = 4,
+    KJ_OP_STR_EMPTY        = 5,
+    KJ_OP_STR_SLAB         = 6,
+    KJ_OP_STR_EXTRA        = 7,
+    KJ_OP_ARR              = 8,
+    KJ_OP_ARR_I32          = 9,
+    KJ_OP_ARR_F64          = 10,
+    KJ_OP_ARR_F64_PAIRS    = 11,
+    KJ_OP_OBJ              = 12,
+    KJ_OP_OBJ_STRS         = 13, /* [13, M, k0, s0, e0, ...] flat all-ASCII-string obj (2<=M<=8) */
+    KJ_OP_ARR_HOMO_STR_OBJ = 14, /* [14, N, M, k0..kM-1, s0,e0, ...] array of identical-shape str objs */
+};
+
+KJ_INLINE bool kj_copy_if_ascii(char* KJ_RESTRICT dst, const char* KJ_RESTRICT src, size_t len) {
+    const uint8_t* s = (const uint8_t*)src;
+    uint8_t* d = (uint8_t*)dst;
+    size_t i = 0;
+#if KJ_ARCH_ARM64
+    if (len >= 16) {
+        uint8x16_t acc = vdupq_n_u8(0);
+        for (; i + 16 <= len; i += 16) {
+            uint8x16_t v = vld1q_u8(s + i);
+            acc = vorrq_u8(acc, v);
+            vst1q_u8(d + i, v);
+        }
+        if (vmaxvq_u8(acc) & 0x80u) return false;
+    }
+#endif
+    uint8_t tail = 0;
+    for (; i < len; i++) {
+        uint8_t c = s[i];
+        tail |= c;
+        d[i] = c;
+    }
+    return (tail & 0x80u) == 0;
+}
+
+KJ_INLINE uint32_t kj_utf8_u16_len(const char* s, size_t len) {
+    const uint8_t* p = (const uint8_t*)s;
+    size_t i = 0;
+    uint32_t u16 = 0;
+#if KJ_ARCH_ARM64
+    if (len >= 16) {
+        uint8x16_t mask_c0 = vdupq_n_u8(0xC0u);
+        uint8x16_t val_80  = vdupq_n_u8(0x80u);
+        uint8x16_t val_f0  = vdupq_n_u8(0xF0u);
+        uint8x16_t ones    = vdupq_n_u8(1u);
+        while (i + 16 <= len) {
+            uint8x16_t acc = vdupq_n_u8(0);
+            size_t chunk_end = i + 16u * 120u;
+            if (chunk_end > len) chunk_end = len & ~15u;
+            for (; i < chunk_end; i += 16) {
+                uint8x16_t v = vld1q_u8(p + i);
+                uint8x16_t not_cont = vmvnq_u8(vceqq_u8(vandq_u8(v, mask_c0), val_80));
+                uint8x16_t is_4b    = vcgeq_u8(v, val_f0);
+                acc = vaddq_u8(acc, vandq_u8(not_cont, ones));
+                acc = vaddq_u8(acc, vandq_u8(is_4b, ones));
+            }
+            u16 += (uint32_t)vaddlvq_u8(acc);
+        }
+    }
+#endif
+    for (; i < len; i++) {
+        uint8_t c = p[i];
+        if ((c & 0xC0u) != 0x80u) u16++;
+        if (c >= 0xF0u) u16++;
+    }
+    return u16;
+}
+
+typedef struct kj_pack_ctx {
+    kj_addon_state_t* st;
+    const kj_doc_t*   doc;
+    int32_t*          ops;
+    size_t            ops_pos;
+    double*           f64;
+    size_t            f64_pos;
+    char*             slab;
+    size_t            slab_pos;
+    char*             u8_slab;
+    size_t            u8_pos;
+    uint32_t          u8_u16_pos;
+    uint32_t          num_keys;
+    bool              direct_src; /* True when entire src_buf is ASCII (<=512KB): ZERO memcpy for clean strings! */
+    bool              used_direct_src;
+    bool              has_proto_key;
+    bool              typed_arrays;
+    uint32_t          min_typed_len;
+    bool              oom;
+} kj_pack_ctx_t;
+
+static void kj_pack_emit_u8_str(kj_pack_ctx_t* pc, const char* s, size_t len) {
+    uint32_t u16_len = kj_utf8_u16_len(s, len);
+    memcpy(pc->u8_slab + pc->u8_pos, s, len);
+    pc->u8_pos += len;
+    int32_t start = (int32_t)pc->u8_u16_pos;
+    pc->u8_u16_pos += u16_len;
+    pc->ops[pc->ops_pos++] = KJ_OP_STR_EXTRA;
+    pc->ops[pc->ops_pos++] = start;
+    pc->ops[pc->ops_pos++] = (int32_t)pc->u8_u16_pos;
+}
+
+static uint32_t kj_pack_add_key_desc(kj_pack_ctx_t* pc, const char* s, uint32_t len) {
+    kj_addon_state_t* st = pc->st;
+    if (KJ_UNLIKELY(len == 9u && memcmp(s, "__proto__", 9) == 0)) {
+        pc->has_proto_key = true;
+    }
+    if (KJ_UNLIKELY(pc->num_keys >= st->pack_keys_cap)) {
+        uint32_t nc = st->pack_keys_cap ? st->pack_keys_cap * 2u : 256u;
+        kj_str_ref_t* nb = (kj_str_ref_t*)realloc(st->pack_keys, (size_t)nc * sizeof(kj_str_ref_t));
+        if (!nb) { pc->oom = true; return 0; }
+        st->pack_keys = nb;
+        st->pack_keys_cap = nc;
+    }
+    uint32_t id = pc->num_keys++;
+    st->pack_keys[id].ptr = s;
+    st->pack_keys[id].len = len;
+    st->pack_keys[id].is_ascii = kj_is_ascii(s, len) ? 1u : 0u;
+    return id;
+}
+
+/* Pack a KJ_TAG_STRING word as an ASCII slab/src slice [out_s, out_e).
+ * Returns false if not a KJ_TAG_STRING, unescaped under direct_src, or non-ASCII. */
+KJ_INLINE bool kj_pack_try_ascii_str(kj_pack_ctx_t* pc, uint64_t vw, int32_t* out_s, int32_t* out_e) {
+    if (KJ_UNLIKELY(kj_tape_tag(vw) != KJ_TAG_STRING)) return false;
+    uint32_t off = (uint32_t)vw;
+    uint32_t len = (uint32_t)((vw >> KJ_STR_LEN_SHIFT) & KJ_STR_LEN_MASK);
+    if (len == 0) {
+        *out_s = 0;
+        *out_e = 0;
+        return true;
+    }
+    bool in_unesc = (vw & KJ_STR_UNESC_BIT) != 0;
+    if (pc->direct_src) {
+        if (KJ_UNLIKELY(in_unesc)) return false;
+        pc->used_direct_src = true;
+        *out_s = (int32_t)off;
+        *out_e = (int32_t)(off + len);
+        return true;
+    }
+    const char* s = (in_unesc ? pc->doc->unesc_buf : pc->doc->src_buf) + off;
+    if (KJ_LIKELY(pc->slab_pos + len <= (size_t)INT32_MAX &&
+                  kj_copy_if_ascii(pc->slab + pc->slab_pos, s, len))) {
+        *out_s = (int32_t)pc->slab_pos;
+        pc->slab_pos += len;
+        *out_e = (int32_t)pc->slab_pos;
+        return true;
+    }
+    return false;
+}
+
+KJ_INLINE uint32_t kj_pack_intern_key(kj_pack_ctx_t* pc, const char* s, uint32_t len) {
+    kj_addon_state_t* st = pc->st;
+    uint64_t h = kj_hash_key(s, len);
+    uint32_t slot = (uint32_t)h & KJ_KEY_ID_TBL_MASK;
+    uint32_t gen = st->key_id_gen;
+    kj_key_id_slot_t* tbl = st->key_id_tbl;
+
+    for (uint32_t probe = 0; probe < 8u; probe++) {
+        kj_key_id_slot_t* e = &tbl[(slot + probe) & KJ_KEY_ID_TBL_MASK];
+        if (e->gen != gen) {
+            uint32_t id = kj_pack_add_key_desc(pc, s, len);
+            e->gen    = gen;
+            e->key_id = id;
+            e->hash   = h;
+            e->ptr    = s;
+            e->len    = len;
+            return id;
+        }
+        if (e->hash == h && e->len == len && memcmp(e->ptr, s, len) == 0) {
+            return e->key_id;
+        }
+    }
+    return kj_pack_add_key_desc(pc, s, len);
+}
+
+KJ_INLINE bool kj_tape_read_double(const uint64_t* tape, uint32_t idx, double* out_d, uint32_t* out_next) {
+    uint64_t w = tape[idx];
+    uint32_t tag = kj_tape_tag(w);
+    if (KJ_LIKELY(tag == KJ_TAG_DOUBLE)) {
+        memcpy(out_d, &tape[idx + 1], 8);
+        *out_next = idx + 2u;
+        return true;
+    }
+    if (tag == KJ_TAG_INT_INLINE) {
+        *out_d = (double)kj_decode_inline_int(w);
+        *out_next = idx + 1u;
+        return true;
+    }
+    if (tag == KJ_TAG_INT64) {
+        *out_d = (double)(int64_t)tape[idx + 1];
+        *out_next = idx + 2u;
+        return true;
+    }
+    if (tag == KJ_TAG_UINT64) {
+        *out_d = (double)tape[idx + 1];
+        *out_next = idx + 2u;
+        return true;
+    }
+    return false;
+}
+
+static void kj_pack_value(kj_pack_ctx_t* pc, uint32_t idx, uint32_t* out_next);
+
+static void kj_pack_value(kj_pack_ctx_t* pc, uint32_t idx, uint32_t* out_next) {
+    const kj_doc_t* doc = pc->doc;
+    const uint64_t* tape = doc->tape;
+    uint64_t w = tape[idx];
+    uint32_t tag = kj_tape_tag(w);
+
+    switch (tag) {
+        case KJ_TAG_NULL:
+            pc->ops[pc->ops_pos++] = KJ_OP_NULL;
+            *out_next = idx + 1u;
+            return;
+
+        case KJ_TAG_TRUE:
+            pc->ops[pc->ops_pos++] = KJ_OP_TRUE;
+            *out_next = idx + 1u;
+            return;
+
+        case KJ_TAG_FALSE:
+            pc->ops[pc->ops_pos++] = KJ_OP_FALSE;
+            *out_next = idx + 1u;
+            return;
+
+        case KJ_TAG_INT_INLINE: {
+            int64_t iv = kj_decode_inline_int(w);
+            *out_next = idx + 1u;
+            if (KJ_LIKELY(iv >= INT32_MIN && iv <= INT32_MAX)) {
+                pc->ops[pc->ops_pos++] = KJ_OP_INT32;
+                pc->ops[pc->ops_pos++] = (int32_t)iv;
+            } else {
+                pc->ops[pc->ops_pos++] = KJ_OP_DOUBLE;
+                pc->f64[pc->f64_pos++] = (double)iv;
+            }
+            return;
+        }
+
+        case KJ_TAG_INT64:
+            *out_next = idx + 2u;
+            pc->ops[pc->ops_pos++] = KJ_OP_DOUBLE;
+            pc->f64[pc->f64_pos++] = (double)(int64_t)tape[idx + 1];
+            return;
+
+        case KJ_TAG_UINT64:
+            *out_next = idx + 2u;
+            pc->ops[pc->ops_pos++] = KJ_OP_DOUBLE;
+            pc->f64[pc->f64_pos++] = (double)tape[idx + 1];
+            return;
+
+        case KJ_TAG_DOUBLE: {
+            double dv;
+            memcpy(&dv, &tape[idx + 1], 8);
+            *out_next = idx + 2u;
+            pc->ops[pc->ops_pos++] = KJ_OP_DOUBLE;
+            pc->f64[pc->f64_pos++] = dv;
+            return;
+        }
+
+        case KJ_TAG_STRING:
+        case KJ_TAG_KEY: {
+            uint32_t off = (uint32_t)w;
+            uint32_t len = (uint32_t)((w >> KJ_STR_LEN_SHIFT) & KJ_STR_LEN_MASK);
+            bool in_unesc = (w & KJ_STR_UNESC_BIT) != 0;
+            *out_next = idx + 1u;
+            if (len == 0) {
+                pc->ops[pc->ops_pos++] = KJ_OP_STR_EMPTY;
+                return;
+            }
+            if (pc->direct_src) {
+                if (KJ_LIKELY(!in_unesc)) {
+                    pc->used_direct_src = true;
+                    pc->ops[pc->ops_pos++] = KJ_OP_STR_SLAB;
+                    pc->ops[pc->ops_pos++] = (int32_t)off;
+                    pc->ops[pc->ops_pos++] = (int32_t)(off + len);
+                } else {
+                    kj_pack_emit_u8_str(pc, doc->unesc_buf + off, len);
+                }
+                return;
+            }
+            const char* s = (in_unesc ? doc->unesc_buf : doc->src_buf) + off;
+            if (KJ_LIKELY(pc->slab_pos + len <= (size_t)INT32_MAX &&
+                          kj_copy_if_ascii(pc->slab + pc->slab_pos, s, len))) {
+                int32_t start = (int32_t)pc->slab_pos;
+                pc->slab_pos += len;
+                pc->ops[pc->ops_pos++] = KJ_OP_STR_SLAB;
+                pc->ops[pc->ops_pos++] = start;
+                pc->ops[pc->ops_pos++] = (int32_t)pc->slab_pos;
+            } else {
+                kj_pack_emit_u8_str(pc, s, len);
+            }
+            return;
+        }
+
+        case KJ_TAG_STRING_EXT:
+        case KJ_TAG_KEY_EXT: {
+            uint64_t off = tape[idx + 1];
+            uint64_t len = tape[idx + 2];
+            bool in_unesc = (w & KJ_STR_UNESC_BIT) != 0;
+            const char* s = (in_unesc ? doc->unesc_buf : doc->src_buf) + off;
+            *out_next = idx + 3u;
+            if (len == 0) {
+                pc->ops[pc->ops_pos++] = KJ_OP_STR_EMPTY;
+                return;
+            }
+            if (len <= (uint64_t)INT32_MAX && pc->slab_pos + (size_t)len <= (size_t)INT32_MAX &&
+                kj_copy_if_ascii(pc->slab + pc->slab_pos, s, (size_t)len)) {
+                int32_t start = (int32_t)pc->slab_pos;
+                pc->slab_pos += (size_t)len;
+                pc->ops[pc->ops_pos++] = KJ_OP_STR_SLAB;
+                pc->ops[pc->ops_pos++] = start;
+                pc->ops[pc->ops_pos++] = (int32_t)pc->slab_pos;
+            } else {
+                kj_pack_emit_u8_str(pc, s, (size_t)len);
+            }
+            return;
+        }
+
+        case KJ_TAG_ARR_START: {
+            uint32_t end_idx = (uint32_t)w;
+            uint32_t count = (uint32_t)((w >> KJ_CNT_SHIFT) & KJ_CNT_MASK);
+            *out_next = end_idx + 1u;
+
+            if (count == 0) {
+                pc->ops[pc->ops_pos++] = KJ_OP_ARR;
+                pc->ops[pc->ops_pos++] = 0;
+                return;
+            }
+
+            if (count >= 2u) {
+                uint64_t w1 = tape[idx + 1u];
+                uint32_t t1 = kj_tape_tag(w1);
+
+                /* Super-instruction A: Homogeneous numeric array (int32 or float64) */
+                if (t1 == KJ_TAG_DOUBLE || t1 == KJ_TAG_INT_INLINE ||
+                    t1 == KJ_TAG_INT64  || t1 == KJ_TAG_UINT64) {
+                    bool all_num = true;
+                    bool all_i32 = !(pc->typed_arrays && count >= pc->min_typed_len);
+                    uint32_t i = idx + 1u;
+                    while (i < end_idx) {
+                        uint64_t ew = tape[i];
+                        uint32_t et = kj_tape_tag(ew);
+                        if (et == KJ_TAG_INT_INLINE) {
+                            if (all_i32) {
+                                int64_t iv = kj_decode_inline_int(ew);
+                                if (iv < INT32_MIN || iv > INT32_MAX) all_i32 = false;
+                            }
+                            i += 1u;
+                        } else if (et == KJ_TAG_DOUBLE || et == KJ_TAG_INT64 || et == KJ_TAG_UINT64) {
+                            all_i32 = false;
+                            i += 2u;
+                        } else {
+                            all_num = false;
+                            break;
+                        }
+                    }
+                    if (all_num) {
+                        if (all_i32) {
+                            pc->ops[pc->ops_pos++] = KJ_OP_ARR_I32;
+                            pc->ops[pc->ops_pos++] = (int32_t)count;
+                            int32_t* dst = pc->ops + pc->ops_pos;
+                            uint32_t k = 0;
+                            for (i = idx + 1u; i < end_idx; i++) {
+                                dst[k++] = (int32_t)kj_decode_inline_int(tape[i]);
+                            }
+                            pc->ops_pos += count;
+                        } else {
+                            pc->ops[pc->ops_pos++] = KJ_OP_ARR_F64;
+                            pc->ops[pc->ops_pos++] = (int32_t)count;
+                            double* dst = pc->f64 + pc->f64_pos;
+                            uint32_t k = 0;
+                            i = idx + 1u;
+                            while (i < end_idx) {
+                                double dv;
+                                kj_tape_read_double(tape, i, &dv, &i);
+                                dst[k++] = dv;
+                            }
+                            pc->f64_pos += count;
+                        }
+                        return;
+                    }
+                }
+
+                /* Super-instruction B: Homogeneous array of 2-element numeric pairs [[x,y], ...] */
+                if (!(pc->typed_arrays && pc->min_typed_len <= 2u) &&
+                    t1 == KJ_TAG_ARR_START &&
+                    ((w1 >> KJ_CNT_SHIFT) & KJ_CNT_MASK) == 2u) {
+                    size_t f64_save = pc->f64_pos;
+                    double* dst = pc->f64 + f64_save;
+                    uint32_t k = 0;
+                    uint32_t cur = idx + 1u;
+                    bool all_pairs = true;
+                    while (cur < end_idx) {
+                        uint64_t sw = tape[cur];
+                        if (KJ_UNLIKELY(kj_tape_tag(sw) != KJ_TAG_ARR_START ||
+                                        ((sw >> KJ_CNT_SHIFT) & KJ_CNT_MASK) != 2u)) {
+                            all_pairs = false;
+                            break;
+                        }
+                        uint32_t sub_end = (uint32_t)sw;
+                        uint32_t p = cur + 1u;
+                        double d0, d1;
+                        if (KJ_UNLIKELY(!kj_tape_read_double(tape, p, &d0, &p) ||
+                                        !kj_tape_read_double(tape, p, &d1, &p) ||
+                                        p != sub_end)) {
+                            all_pairs = false;
+                            break;
+                        }
+                        dst[k]     = d0;
+                        dst[k + 1] = d1;
+                        k += 2u;
+                        cur = sub_end + 1u;
+                    }
+                    if (all_pairs && k == count * 2u) {
+                        pc->f64_pos = f64_save + k;
+                        pc->ops[pc->ops_pos++] = KJ_OP_ARR_F64_PAIRS;
+                        pc->ops[pc->ops_pos++] = (int32_t)count;
+                        return;
+                    }
+                    pc->f64_pos = f64_save;
+                }
+
+                /* Super-instruction C: Homogeneous array of identical-shape flat ASCII-string objects
+                 * e.g. REST/DB rows [{ name, url, color }, ...]. Zero per-row key hashing! */
+                if (t1 == KJ_TAG_OBJ_START) {
+                    uint32_t nk = (uint32_t)((w1 >> KJ_CNT_SHIFT) & KJ_CNT_MASK);
+                    uint32_t first_end = (uint32_t)w1;
+                    /* A flat object with nk KJ_TAG_KEY + KJ_TAG_STRING pairs occupies exactly 2*nk words */
+                    if (nk >= 1u && nk <= 8u && first_end == idx + 1u + 1u + nk * 2u) {
+                        const char* ref_k[8];
+                        uint32_t    ref_klen[8];
+                        bool        ok0 = true;
+                        for (uint32_t j = 0; j < nk; j++) {
+                            uint64_t kw = tape[idx + 2u + j * 2u];
+                            uint64_t vw = tape[idx + 3u + j * 2u];
+                            if (kj_tape_tag(kw) != KJ_TAG_KEY || kj_tape_tag(vw) != KJ_TAG_STRING) {
+                                ok0 = false;
+                                break;
+                            }
+                            bool ku = (kw & KJ_STR_UNESC_BIT) != 0;
+                            ref_k[j]    = (ku ? doc->unesc_buf : doc->src_buf) + (uint32_t)kw;
+                            ref_klen[j] = (uint32_t)((kw >> KJ_STR_LEN_SHIFT) & KJ_STR_LEN_MASK);
+                        }
+                        if (ok0) {
+                            size_t ops_save  = pc->ops_pos;
+                            size_t slab_save = pc->slab_pos;
+                            int32_t* out = pc->ops + ops_save;
+                            out[0] = KJ_OP_ARR_HOMO_STR_OBJ;
+                            out[1] = (int32_t)count;
+                            out[2] = (int32_t)nk;
+                            for (uint32_t j = 0; j < nk; j++) {
+                                out[3u + j] = (int32_t)kj_pack_intern_key(pc, ref_k[j], ref_klen[j]);
+                            }
+                            size_t p_out = 3u + nk;
+                            uint32_t cur = idx + 1u;
+                            bool all_ok = true;
+                            for (uint32_t elem = 0; elem < count; elem++) {
+                                if (KJ_UNLIKELY(cur >= end_idx)) { all_ok = false; break; }
+                                uint64_t ow = tape[cur];
+                                uint32_t oend = (uint32_t)ow;
+                                if (KJ_UNLIKELY(kj_tape_tag(ow) != KJ_TAG_OBJ_START ||
+                                                ((ow >> KJ_CNT_SHIFT) & KJ_CNT_MASK) != nk ||
+                                                oend != cur + 1u + nk * 2u)) {
+                                    all_ok = false;
+                                    break;
+                                }
+                                uint32_t base = cur + 1u;
+                                for (uint32_t j = 0; j < nk; j++) {
+                                    uint64_t kw = tape[base + j * 2u];
+                                    if (KJ_UNLIKELY(kj_tape_tag(kw) != KJ_TAG_KEY)) { all_ok = false; break; }
+                                    uint32_t kl = (uint32_t)((kw >> KJ_STR_LEN_SHIFT) & KJ_STR_LEN_MASK);
+                                    if (KJ_UNLIKELY(kl != ref_klen[j])) { all_ok = false; break; }
+                                    bool ku = (kw & KJ_STR_UNESC_BIT) != 0;
+                                    const char* ks = (ku ? doc->unesc_buf : doc->src_buf) + (uint32_t)kw;
+                                    if (KJ_UNLIKELY(elem > 0 && memcmp(ks, ref_k[j], kl) != 0)) { all_ok = false; break; }
+                                    int32_t ss, se;
+                                    if (KJ_UNLIKELY(!kj_pack_try_ascii_str(pc, tape[base + 1u + j * 2u], &ss, &se))) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    out[p_out++] = ss;
+                                    out[p_out++] = se;
+                                }
+                                if (KJ_UNLIKELY(!all_ok)) break;
+                                cur = oend + 1u;
+                            }
+                            if (all_ok && cur == end_idx) {
+                                pc->ops_pos = ops_save + p_out;
+                                return;
+                            }
+                            pc->ops_pos  = ops_save;
+                            pc->slab_pos = slab_save;
+                        }
+                    }
+                }
+            }
+
+            pc->ops[pc->ops_pos++] = KJ_OP_ARR;
+            pc->ops[pc->ops_pos++] = (int32_t)count;
+            uint32_t cur = idx + 1u;
+            while (cur < end_idx) {
+                uint32_t next_cur = cur;
+                kj_pack_value(pc, cur, &next_cur);
+                cur = next_cur;
+            }
+            return;
+        }
+
+        case KJ_TAG_OBJ_START: {
+            uint32_t end_idx = (uint32_t)w;
+            uint32_t count = (uint32_t)((w >> KJ_CNT_SHIFT) & KJ_CNT_MASK);
+            *out_next = end_idx + 1u;
+
+            /* Super-instruction D: Flat all-ASCII-string object (2 <= count <= 8) — ZERO recursive calls! */
+            if (count >= 2u && count <= 8u && end_idx == idx + 1u + count * 2u) {
+                size_t ops_save  = pc->ops_pos;
+                size_t slab_save = pc->slab_pos;
+                int32_t* out = pc->ops + ops_save;
+                out[0] = KJ_OP_OBJ_STRS;
+                out[1] = (int32_t)count;
+                size_t p_out = 2u;
+                bool all_str = true;
+                uint32_t base = idx + 1u;
+                for (uint32_t j = 0; j < count; j++) {
+                    uint64_t kw = tape[base + j * 2u];
+                    uint64_t vw = tape[base + 1u + j * 2u];
+                    if (kj_tape_tag(kw) != KJ_TAG_KEY) { all_str = false; break; }
+                    int32_t ss, se;
+                    if (!kj_pack_try_ascii_str(pc, vw, &ss, &se)) { all_str = false; break; }
+                    bool ku = (kw & KJ_STR_UNESC_BIT) != 0;
+                    const char* ks = (ku ? doc->unesc_buf : doc->src_buf) + (uint32_t)kw;
+                    uint32_t kl = (uint32_t)((kw >> KJ_STR_LEN_SHIFT) & KJ_STR_LEN_MASK);
+                    out[p_out++] = (int32_t)kj_pack_intern_key(pc, ks, kl);
+                    out[p_out++] = ss;
+                    out[p_out++] = se;
+                }
+                if (all_str) {
+                    pc->ops_pos = ops_save + p_out;
+                    return;
+                }
+                pc->ops_pos  = ops_save;
+                pc->slab_pos = slab_save;
+            }
+
+            pc->ops[pc->ops_pos++] = KJ_OP_OBJ;
+            pc->ops[pc->ops_pos++] = (int32_t)count;
+
+            uint32_t cur = idx + 1u;
+            while (cur < end_idx) {
+                uint64_t kw = tape[cur];
+                uint32_t ktag = kj_tape_tag(kw);
+                const char* ks;
+                uint32_t klen;
+                uint32_t v_idx;
+                bool in_unesc = (kw & KJ_STR_UNESC_BIT) != 0;
+                if (KJ_LIKELY(ktag == KJ_TAG_KEY)) {
+                    ks = (in_unesc ? doc->unesc_buf : doc->src_buf) + (uint32_t)kw;
+                    klen = (uint32_t)((kw >> KJ_STR_LEN_SHIFT) & KJ_STR_LEN_MASK);
+                    v_idx = cur + 1u;
+                } else {
+                    ks = (in_unesc ? doc->unesc_buf : doc->src_buf) + tape[cur + 1];
+                    klen = (uint32_t)tape[cur + 2];
+                    v_idx = cur + 3u;
+                }
+                uint32_t kid = kj_pack_intern_key(pc, ks, klen);
+                pc->ops[pc->ops_pos++] = (int32_t)kid;
+                uint32_t next_cur = v_idx;
+                kj_pack_value(pc, v_idx, &next_cur);
+                cur = next_cur;
+            }
+            return;
+        }
+
+        default:
+            pc->ops[pc->ops_pos++] = KJ_OP_NULL;
+            *out_next = idx + 1u;
+            return;
+    }
+}
+
+/* _parseToTape(input, opsInt32, f64Float64, typedArrays, minTypedLen, outMeta) -> int32 flags
+ * outMeta[0] = strSlab (string or null)
+ * outMeta[1] = keys (string[] or null)
+ * outMeta[2] = extraStrs (string[] or null)
+ * outMeta[3] = newOps (Int32Array if grown, else untouched)
+ * outMeta[4] = newF64 (Float64Array if grown, else untouched)
+ * Returns flags bitmask: bit 0 = hasSlab, bit 1 = hasKeys, bit 2 = hasExtras, bit 3 = grewOps, bit 4 = grewF64
+ */
+static napi_value napi_kj_parse_to_tape(napi_env env, napi_callback_info info) {
+    size_t argc = 6;
+    napi_value argv[6];
+    void* data_ptr = NULL;
+    NAPI_CHECK(env, napi_get_cb_info(env, info, &argc, argv, NULL, &data_ptr));
+    if (argc < 6) return kj_throw_err(env, "_parseToTape requires 6 arguments");
+
+    const char* raw = NULL;
+    size_t len = 0;
+    bool owned = false;
+    if (!kj_napi_get_input(env, argv[0], &raw, &len, &owned)) {
+        return kj_throw_err(env, "input must be a Buffer, Uint8Array, or string");
+    }
+
+    napi_typedarray_type t_ops, t_f64;
+    size_t ops_cap = 0, f64_cap = 0, bo = 0;
+    void* ops_ptr = NULL;
+    void* f64_ptr = NULL;
+    if (napi_get_typedarray_info(env, argv[1], &t_ops, &ops_cap, &ops_ptr, NULL, &bo) != napi_ok ||
+        t_ops != napi_int32_array ||
+        napi_get_typedarray_info(env, argv[2], &t_f64, &f64_cap, &f64_ptr, NULL, &bo) != napi_ok ||
+        t_f64 != napi_float64_array) {
+        if (owned) free((void*)raw);
+        return kj_throw_err(env, "invalid tape buffers");
+    }
+
+    bool typed_arrays = false;
+    uint32_t min_typed_len = 8u;
+    napi_get_value_bool(env, argv[3], &typed_arrays);
+    napi_get_value_uint32(env, argv[4], &min_typed_len);
+    if (min_typed_len < 2u) min_typed_len = 2u;
+
+    kj_addon_state_t* st = (kj_addon_state_t*)data_ptr;
+    kj_result_t res;
+    kj_doc_t* doc = kj_parse(st->parser, raw, len, NULL, &res);
+    if (!doc) {
+        if (owned) free((void*)raw);
+        return kj_throw_syntax(env, res);
+    }
+
+    /* Bandwidth-optimal hybrid dispatch:
+     * For large string-blob documents (>=512 KB and >=48 input bytes/token, e.g. long prose/HTML),
+     * memory copy bandwidth dominates over N-API call overhead — direct single-copy C materialization
+     * with 64-batched napi_define_properties avoids double-copying multi-MB string payloads. */
+    if (doc->src_len >= 512u * 1024u && doc->tape_len > 0 &&
+        (doc->src_len / (size_t)doc->tape_len) >= 48u) {
+        napi_value direct_val = kj_materialize_doc_from(env, st->mat_ctx, doc, 0, typed_arrays, min_typed_len);
+        if (owned) free((void*)raw);
+        if (!direct_val) return NULL;
+        NAPI_CHECK(env, napi_set_element(env, argv[5], 0, direct_val));
+        napi_value ret;
+        NAPI_CHECK(env, napi_create_int32(env, -1, &ret));
+        return ret;
+    }
+
+    int32_t flags = 0;
+    size_t need_ops = (size_t)doc->tape_len * 4u + 32u;
+    size_t need_f64 = (size_t)doc->tape_len + 16u;
+    size_t need_slab = doc->src_len + doc->unesc_len + 64u;
+
+    if (need_ops > ops_cap) {
+        size_t nc = ops_cap ? ops_cap : 65536u;
+        while (nc < need_ops) nc *= 2u;
+        napi_value ab, ta;
+        if (napi_create_arraybuffer(env, nc * sizeof(int32_t), &ops_ptr, &ab) != napi_ok ||
+            napi_create_typedarray(env, napi_int32_array, nc, ab, 0, &ta) != napi_ok ||
+            napi_set_element(env, argv[5], 3, ta) != napi_ok) {
+            if (owned) free((void*)raw);
+            return NULL;
+        }
+        flags |= 8;
+    }
+    if (need_f64 > f64_cap) {
+        size_t nc = f64_cap ? f64_cap : 32768u;
+        while (nc < need_f64) nc *= 2u;
+        napi_value ab, ta;
+        if (napi_create_arraybuffer(env, nc * sizeof(double), &f64_ptr, &ab) != napi_ok ||
+            napi_create_typedarray(env, napi_float64_array, nc, ab, 0, &ta) != napi_ok ||
+            napi_set_element(env, argv[5], 4, ta) != napi_ok) {
+            if (owned) free((void*)raw);
+            return NULL;
+        }
+        flags |= 16;
+    }
+    if (need_slab > st->str_slab_cap) {
+        size_t nc = st->str_slab_cap ? st->str_slab_cap : 65536u;
+        while (nc < need_slab) nc *= 2u;
+        char* nb = (char*)realloc(st->str_slab, nc);
+        if (!nb) {
+            if (owned) free((void*)raw);
+            return kj_throw_err(env, "out of memory");
+        }
+        st->str_slab = nb;
+        st->str_slab_cap = nc;
+    }
+    if (need_slab > st->u8_slab_cap) {
+        size_t nc = st->u8_slab_cap ? st->u8_slab_cap : 65536u;
+        while (nc < need_slab) nc *= 2u;
+        char* nb = (char*)realloc(st->u8_slab, nc);
+        if (!nb) {
+            if (owned) free((void*)raw);
+            return kj_throw_err(env, "out of memory");
+        }
+        st->u8_slab = nb;
+        st->u8_slab_cap = nc;
+    }
+
+    st->key_id_gen++;
+    if (KJ_UNLIKELY(st->key_id_gen == 0)) {
+        memset(st->key_id_tbl, 0, KJ_KEY_ID_TBL_SIZE * sizeof(kj_key_id_slot_t));
+        st->key_id_gen = 1;
+    }
+
+    /* Direct zero-copy ASCII source slicing for pure-ASCII buffers up to 512 KB.
+     * Any rare escaped string (unesc_buf) goes to u8_slab cleanly! */
+    bool direct_src = (doc->src_len > 0 && doc->src_len <= 512u * 1024u &&
+                       doc->unesc_len <= (doc->src_len >> 2) &&
+                       kj_is_ascii(doc->src_buf, doc->src_len));
+
+    kj_pack_ctx_t pc;
+    pc.st              = st;
+    pc.doc             = doc;
+    pc.ops             = (int32_t*)ops_ptr;
+    pc.ops_pos         = 0;
+    pc.f64             = (double*)f64_ptr;
+    pc.f64_pos         = 0;
+    pc.slab            = st->str_slab;
+    pc.slab_pos        = 0;
+    pc.u8_slab         = st->u8_slab;
+    pc.u8_pos          = 0;
+    pc.u8_u16_pos      = 0;
+    pc.num_keys        = 0;
+    pc.direct_src      = direct_src;
+    pc.used_direct_src = false;
+    pc.has_proto_key   = false;
+    pc.typed_arrays    = typed_arrays;
+    pc.min_typed_len   = min_typed_len;
+    pc.oom             = false;
+
+    uint32_t next = 0;
+    kj_pack_value(&pc, 0, &next);
+
+    if (KJ_UNLIKELY(pc.oom)) {
+        if (owned) free((void*)raw);
+        return kj_throw_err(env, "out of memory");
+    }
+
+    if (pc.has_proto_key) flags |= 32;
+
+    if (pc.used_direct_src) {
+        napi_value slab_str;
+        if (napi_create_string_latin1(env, doc->src_buf, doc->src_len, &slab_str) != napi_ok ||
+            napi_set_element(env, argv[5], 0, slab_str) != napi_ok) {
+            if (owned) free((void*)raw);
+            return NULL;
+        }
+        flags |= 1;
+    } else if (pc.slab_pos > 0) {
+        napi_value slab_str;
+        if (napi_create_string_latin1(env, pc.slab, pc.slab_pos, &slab_str) != napi_ok ||
+            napi_set_element(env, argv[5], 0, slab_str) != napi_ok) {
+            if (owned) free((void*)raw);
+            return NULL;
+        }
+        flags |= 1;
+    }
+
+    if (pc.num_keys > 0) {
+        const kj_str_ref_t* kr = st->pack_keys;
+        napi_value js_keys;
+        if (napi_create_array_with_length(env, pc.num_keys, &js_keys) != napi_ok) {
+            if (owned) free((void*)raw);
+            return NULL;
+        }
+        for (uint32_t i = 0; i < pc.num_keys; i++) {
+            napi_value k;
+#if NAPI_VERSION >= 10
+            napi_status ks = kr[i].is_ascii
+                ? node_api_create_property_key_latin1(env, kr[i].ptr, kr[i].len, &k)
+                : node_api_create_property_key_utf8(env, kr[i].ptr, kr[i].len, &k);
+#else
+            napi_status ks = kr[i].is_ascii
+                ? napi_create_string_latin1(env, kr[i].ptr, kr[i].len, &k)
+                : napi_create_string_utf8(env, kr[i].ptr, kr[i].len, &k);
+#endif
+            if (ks != napi_ok || napi_set_element(env, js_keys, i, k) != napi_ok) {
+                if (owned) free((void*)raw);
+                return NULL;
+            }
+        }
+        if (napi_set_element(env, argv[5], 1, js_keys) != napi_ok) {
+            if (owned) free((void*)raw);
+            return NULL;
+        }
+        flags |= 2;
+    }
+
+    if (pc.u8_pos > 0) {
+        napi_value u8_str;
+        if (napi_create_string_utf8(env, pc.u8_slab, pc.u8_pos, &u8_str) != napi_ok ||
+            napi_set_element(env, argv[5], 2, u8_str) != napi_ok) {
+            if (owned) free((void*)raw);
+            return NULL;
+        }
+        flags |= 4;
+    }
+
+    if (owned) free((void*)raw);
+
+    napi_value ret;
+    NAPI_CHECK(env, napi_create_int32(env, flags, &ret));
+    return ret;
 }
 
 /* ============================================================================
@@ -1366,8 +2210,9 @@ static napi_value napi_kj_info(napi_env env, napi_callback_info info) {
 
 static napi_value Init(napi_env env, napi_value exports) {
     kj_addon_state_t* st = (kj_addon_state_t*)calloc(1, sizeof(kj_addon_state_t));
-    st->parser  = kj_parser_create();
-    st->mat_ctx = (kj_mat_ctx_t*)calloc(1, sizeof(kj_mat_ctx_t));
+    st->parser     = kj_parser_create();
+    st->mat_ctx    = (kj_mat_ctx_t*)calloc(1, sizeof(kj_mat_ctx_t));
+    st->key_id_tbl = (kj_key_id_slot_t*)calloc(KJ_KEY_ID_TBL_SIZE, sizeof(kj_key_id_slot_t));
     napi_add_env_cleanup_hook(env, kj_addon_cleanup, st);
 
     napi_property_descriptor doc_props[] = {
@@ -1403,6 +2248,7 @@ static napi_value Init(napi_env env, napi_value exports) {
 
     napi_property_descriptor exports_props[] = {
         { "parse", NULL, napi_kj_parse, NULL, NULL, NULL, napi_default, st },
+        { "_parseToTape", NULL, napi_kj_parse_to_tape, NULL, NULL, NULL, napi_default, st },
         { "query", NULL, napi_kj_query, NULL, NULL, NULL, napi_default, st },
         { "flattenFloat64", NULL, napi_kj_flatten_f64, NULL, NULL, NULL, napi_default, st },
         { "parseLazy", NULL, napi_kj_parse_lazy, NULL, NULL, NULL, napi_default, st },
