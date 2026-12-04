@@ -9,7 +9,7 @@ function loadNative() {
   }
 
   const triple = `${process.platform}-${process.arch}`;
-  const pkgName = `@kaonjson/${triple}`;
+  const pkgName = `kaonjson-${triple}`;
 
   // 1. Try platform optionalDependency package (production npm Option 1)
   try {

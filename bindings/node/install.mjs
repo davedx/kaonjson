@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * npm `install` hook for kaonjson:
- *   1. If the prebuilt platform optionalDependency (@kaonjson/<platform>-<arch>)
+ *   1. If the prebuilt platform optionalDependency (kaonjson-<platform>-<arch>)
  *      or a local prebuild already loads cleanly, exit 0 immediately (<10ms).
  *   2. Otherwise, compile the bundled C11/NEON sources in ./native/ locally via
  *      build.mjs so unsupported platforms or --omit=optional installs still work.
@@ -19,7 +19,7 @@ if (process.env.KAONJSON_SKIP_INSTALL === "1") {
 const here = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const triple = `${process.platform}-${process.arch}`;
-const pkgName = `@kaonjson/${triple}`;
+const pkgName = `kaonjson-${triple}`;
 
 // 1. Prebuilt optionalDependency installed & loadable? Done!
 try {

@@ -10,7 +10,7 @@ Beats V8's built-in `JSON.parse` on **all 6/6 standard JSON corpora** (up to **8
 npm install kaonjson
 ```
 
-- **Apple Silicon macOS (`darwin-arm64`)**: automatically installs the prebuilt `@kaonjson/darwin-arm64` native binary (zero compile step).
+- **Apple Silicon macOS (`darwin-arm64`)**: automatically installs the prebuilt `kaonjson-darwin-arm64` native binary (zero compile step).
 - **Other platforms (Linux arm64/x64, Intel macOS)**: automatically compiles from the bundled standalone C11 sources during `npm install` (requires a C11 compiler like `clang` or `gcc` and Node headers).
 - **Node.js requirement**: `>= 20.19.0` (Node 20 LTS, 22 LTS, 24+ with Node-API 10).
 

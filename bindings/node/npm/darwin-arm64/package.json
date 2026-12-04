@@ -1,5 +1,5 @@
 {
-  "name": "@kaonjson/darwin-arm64",
+  "name": "kaonjson-darwin-arm64",
   "version": "0.1.0",
   "description": "Prebuilt Apple Silicon (darwin-arm64) native Node-API binary for kaonjson",
   "os": [

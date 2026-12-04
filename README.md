@@ -135,7 +135,7 @@ For NDJSON streams, call `kj_parse_ndjson(data, len, opts, callback, ctx)` — a
 
 ### Option 3: Node.js (Standalone npm Package, Node-API 10)
 
-`bindings/node/` is packaged as a standalone npm library (`kaonjson` + `@kaonjson/darwin-arm64` via `optionalDependencies`, with automatic bundled-C11 source-compile fallback on other platforms, CJS + ESM + TypeScript declarations):
+`bindings/node/` is packaged as a standalone npm library (`kaonjson` + `kaonjson-darwin-arm64` via `optionalDependencies`, with automatic bundled-C11 source-compile fallback on other platforms, CJS + ESM + TypeScript declarations):
 
 ```bash
 npm install kaonjson

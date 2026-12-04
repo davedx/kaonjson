@@ -36,7 +36,7 @@
     "node": ">=20.19.0"
   },
   "optionalDependencies": {
-    "@kaonjson/darwin-arm64": "0.1.0"
+    "kaonjson-darwin-arm64": "0.1.0"
   },
   "repository": {
     "type": "git",
