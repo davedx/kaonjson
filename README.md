@@ -4,7 +4,7 @@
 [![PyPI](https://img.shields.io/pypi/v/kaonjson?label=PyPI&color=3775a9)](https://pypi.org/project/kaonjson/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-**Ultra-fast, strict RFC 8259 JSON serialization and deserialization engineered for Apple Silicon (MacBooks & iPhones), with portable C11 core, native Swift bindings, a [Node.js npm package](https://www.npmjs.com/package/kaonjson), and a [Python PyPI package](https://pypi.org/project/kaonjson/).**
+**Ultra-fast, strict RFC 8259 multi-architecture JSON serialization and deserialization (ARM64 & x86_64, with dedicated Apple Silicon NEON/PMULL acceleration) — portable C11 core, native Swift bindings, a [Node.js npm package](https://www.npmjs.com/package/kaonjson), and a [Python PyPI package](https://pypi.org/project/kaonjson/).**
 
 - **Node.js (npm)**: [`kaonjson`](https://www.npmjs.com/package/kaonjson) (`npm install kaonjson`)
 - **Python (PyPI)**: [`kaonjson`](https://pypi.org/project/kaonjson/) (`pip install kaonjson`)
@@ -14,20 +14,21 @@
 
 ## What is this?
 
-`kaonjson` is a high-throughput JSON parser and serializer written in C11 with ARM64 NEON/PMULL intrinsics, thin Swift bindings, a zero-dependency Node-API 10 addon, and a GIL-released CPython C-API extension. It is built from first principles to push JSON **reading, writing, and streaming** **2x–11x faster** than state-of-the-art C/C++ libraries (`yyjson` and `simdjson`), up to **53x faster than V8's native `JSON`** in Node.js, and up to **110x faster than stdlib `json`** in Python — without relaxing correctness:
+`kaonjson` is a multi-architecture, high-throughput JSON parser and serializer written in portable C11 — with dedicated ARM64 NEON/PMULL SIMD kernels on Apple Silicon & Linux ARM64, a portable SWAR + multi-core C11 backend on x86_64 (Intel macOS & Linux), thin Swift bindings, a zero-dependency Node-API 10 addon, and a GIL-released CPython C-API extension. It is built from first principles to push JSON **reading, writing, and streaming** **2x–11x faster** than state-of-the-art C/C++ libraries (`yyjson` and `simdjson`), up to **53x faster than V8's native `JSON`** in Node.js, and up to **110x faster than stdlib `json`** in Python — without relaxing correctness:
 
-- **Synchronous Read & Write**: Parses JSON into a compact, 8-byte pre-order flat tape DOM and serializes back to minified or pretty JSON at up to **19.9 GB/s read** and **36.3 GB/s write** on an M1 Pro.
+- **Multi-Architecture Support (ARM64 & x86_64)**: Runs out of the box on Apple Silicon (M-series Macs & A-series iPhones/iPads), Linux ARM64, Intel macOS, and Linux x86_64. ARM64 gets full NEON/PMULL SIMD acceleration; x86_64 runs the portable C11 SWAR, 1-multiply Schubfach, and multi-core work-stealing engine (with dedicated AVX2/AVX-512 SIMD kernels next on the roadmap).
+- **Synchronous Read & Write**: Parses JSON into a compact, 8-byte pre-order flat tape DOM and serializes back to minified or pretty JSON at up to **19.9 GB/s read** and **36.3 GB/s write** on Apple Silicon (M1 Pro).
 - **Streaming Read & Write**: Incremental chunked pull parser (resilient down to 1-byte chunk splits), parallel NDJSON stream parser (**14.9 GB/s**), and a buffered / zero-copy parallel sink writer (**up to 54 GB/s**).
 - **Zero-compromise Compliance**: Passes 100% of `JSONTestSuite` (sync and 3-byte chunked streaming), full RFC 3629 UTF-8 validation, and **1.28M+** independent-oracle IEEE-754 shortest round-trip float proofs.
-- **Portable Roadmap**: Tuned for all Apple Silicon chips (A-series iPhones through M-series Macs via runtime `hw.perflevel0.physicalcpu` scaling — never hardcoded to a single chip), with a clean architecture ready for x86 AVX2/AVX-512 backends next.
 
 ---
 
 ## Who is this for?
 
+- **Node.js & Python developers** across macOS and Linux (ARM64 and x86_64) who want faster JSON parsing, validation, minification, path queries, NumPy/TypedArray serialization, or NDJSON streaming.
 - **macOS & iOS engineers** bottlenecked by `JSONSerialization` / `Codable` (or even `yyjson` / `simdjson`) on large API payloads, GeoJSON/map tiles, ML embeddings, telemetry logs, or local caches.
-- **C/C++ and systems developers** building high-throughput data pipelines, proxies, log/NDJSON processors, or LLM/agent streaming services on Apple Silicon servers or developer workstations.
-- **Anyone who needs fast JSON *writing* as well as *reading*** — most SIMD libraries only accelerate parsing, while `kaonjson` applies SIMD, stateless pre-order tapes, and 1-multiply Schubfach formatting to serialization and streaming output too.
+- **C/C++ and systems developers** building high-throughput data pipelines, proxies, log/NDJSON processors, or LLM/agent streaming services on ARM64 or x86_64 workstations and servers.
+- **Anyone who needs fast JSON *writing* as well as *reading*** — most SIMD libraries only accelerate parsing, while `kaonjson` applies SIMD/SWAR, stateless pre-order tapes, and 1-multiply Schubfach formatting to serialization and streaming output too.
 
 ---
 

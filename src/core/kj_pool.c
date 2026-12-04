@@ -6,6 +6,8 @@
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #include <dispatch/dispatch.h>
+#elif defined(__unix__) || defined(__linux__)
+#include <unistd.h>
 #endif
 
 /* ============================================================================
@@ -26,6 +28,9 @@ uint32_t kj_detect_pcores(void) {
     } else if (sysctlbyname("hw.physicalcpu", &val, &sz, NULL, 0) == 0 && val > 0) {
         pcores = (uint32_t)val;
     }
+#elif defined(_SC_NPROCESSORS_ONLN)
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu > 0) pcores = (uint32_t)ncpu;
 #endif
     if (pcores < 1) pcores = 1;
     if (pcores > 16) pcores = 16;
